@@ -75,6 +75,38 @@ void lv_draw_ppe_configure_and_start_transfer(lv_draw_ppe_configuration_t *ppe_d
  */
 void lv_draw_ppe_deinit(void);
 
+/**
+ * @brief Initialize the PPE clock, lock and interrupt shared by all PPE users
+ */
+int lv_draw_ppe_hw_init(void);
+
+/**
+ * @brief Lock the PPE for a whole job
+ * @return 0 on success, -1 on timeout
+ */
+int lv_draw_ppe_lock(uint32_t timeout_ms);
+
+/**
+ * @brief Unlock the PPE
+ */
+void lv_draw_ppe_unlock(void);
+
+/**
+ * @brief Start the configured PPE job and wait for it
+ * @return 0 on success, -1 on timeout
+ */
+int lv_draw_ppe_run(uint32_t timeout_ms);
+
+/**
+ * @brief Set the callback that makes LVGL wait while another user needs the PPE
+ */
+void lv_draw_ppe_set_yield(int (*want)(void));
+
+/**
+ * @brief Get the PPE draw thread handle
+ */
+void *lv_draw_ppe_thread(void);
+
 #ifdef __cplusplus
 } /*extern "C"*/
 #endif
