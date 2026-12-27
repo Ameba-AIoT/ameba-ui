@@ -16,6 +16,7 @@
 #include "ameba_soc.h"
 #include "os_wrapper.h"
 #include "ameba_ppe.h"
+#include "rtk_assert.h"
 
 #include "lvgl.h"
 #include "lvgl_private.h"
@@ -72,11 +73,15 @@ typedef struct {
     bool exit_status;
     bool inited;
 #endif
-    rtos_sema_t ppe_sema;
-    rtos_sema_t trans_sema;
 } lv_draw_ppe_unit_t;
 
 static lv_draw_ppe_unit_t *g_ppe_ctx = NULL;
+
+#define PPE_JOB_TIMEOUT_MS 1000
+static rtos_mutex_t s_ppe_lock;
+static rtos_sema_t s_ppe_done;
+static volatile int s_ppe_ready;
+static int (*volatile s_ppe_yield)(void);
 static int32_t _ppe_evaluate(lv_draw_unit_t *draw_unit, lv_draw_task_t *task);
 static int32_t _ppe_dispatch(lv_draw_unit_t *draw_unit, lv_layer_t *layer);
 static int32_t _ppe_delete(lv_draw_unit_t *draw_unit);
@@ -92,8 +97,65 @@ static void PPE_INTHandler_display(void)
 
     if (irq_status & PPE_BIT_INTR_ST_ALL_OVER) {
         PPE_ClearINTPendingBit(PPE_BIT_INTR_ST_ALL_OVER);
-        rtos_sema_give(g_ppe_ctx->ppe_sema);
+        rtos_sema_give(s_ppe_done);
     }
+}
+
+int lv_draw_ppe_hw_init(void)
+{
+    if (s_ppe_ready) {
+        return 0;
+    }
+    RCC_PeriphClockCmd(APBPeriph_PPE, APBPeriph_PPE_CLOCK, ENABLE);
+    int ok = rtos_mutex_create(&s_ppe_lock) == RTK_SUCCESS;
+    rtk_assert(ok, "ppe lock create");
+    ok = rtos_sema_create_binary(&s_ppe_done) == RTK_SUCCESS;
+    rtk_assert(ok, "ppe sema create");
+    InterruptRegister((IRQ_FUN)PPE_INTHandler_display, PPE_IRQ, (uint32_t)NULL, INT_PRI_MIDDLE);
+    InterruptEn(PPE_IRQ, INT_PRI_MIDDLE);
+    s_ppe_ready = 1;
+    return 0;
+}
+
+int lv_draw_ppe_lock(uint32_t timeout_ms)
+{
+    return rtos_mutex_take(s_ppe_lock, timeout_ms) == RTK_SUCCESS ? 0 : -1;
+}
+
+void lv_draw_ppe_unlock(void)
+{
+    rtos_mutex_give(s_ppe_lock);
+}
+
+int lv_draw_ppe_run(uint32_t timeout_ms)
+{
+    /* clear before draining, so a late completion of the last job is dropped */
+    PPE_ClearINTPendingBit(PPE_BIT_INTR_ST_ALL_OVER);
+    while (rtos_sema_take(s_ppe_done, 0) == RTK_SUCCESS) {
+    }
+    PPE_MaskINTConfig(PPE_BIT_INTR_ST_ALL_OVER, ENABLE);
+    PPE_Cmd(ENABLE);
+    if (rtos_sema_take(s_ppe_done, timeout_ms) != RTK_SUCCESS) {
+        PPE_Cmd(DISABLE);
+        RCC_PeriphClockCmd(APBPeriph_PPE, APBPeriph_PPE_CLOCK, DISABLE);
+        RCC_PeriphClockCmd(APBPeriph_PPE, APBPeriph_PPE_CLOCK, ENABLE);
+        return -1;
+    }
+    return 0;
+}
+
+void *lv_draw_ppe_thread(void)
+{
+#if LV_USE_PPE_THREAD
+    return g_ppe_ctx && g_ppe_ctx->inited ? (void *)g_ppe_ctx->thread.xTaskHandle : NULL;
+#else
+    return NULL;
+#endif
+}
+
+void lv_draw_ppe_set_yield(int (*want)(void))
+{
+    s_ppe_yield = want;
 }
 
 void lv_draw_ppe_init(void)
@@ -106,10 +168,7 @@ void lv_draw_ppe_init(void)
     draw_ppe_unit->task_act = NULL;
     g_ppe_ctx = draw_ppe_unit;
 
-    RCC_PeriphClockCmd(APBPeriph_PPE, APBPeriph_PPE_CLOCK, ENABLE);
-    rtos_sema_create(&g_ppe_ctx->ppe_sema, 0, RTOS_SEMA_MAX_COUNT);
-    rtos_sema_create(&g_ppe_ctx->trans_sema, 0, RTOS_SEMA_MAX_COUNT);
-    rtos_sema_give(g_ppe_ctx->trans_sema);
+    lv_draw_ppe_hw_init();
 #if LV_USE_PPE_THREAD
     lv_thread_init(&draw_ppe_unit->thread, "ppdraw", LV_THREAD_PRIO_HIGH,
                 _ppe_render_thread_cb, 8 * 1024, draw_ppe_unit);
@@ -118,7 +177,6 @@ void lv_draw_ppe_init(void)
 
 void lv_draw_ppe_deinit(void)
 {
-    rtos_sema_delete(g_ppe_ctx->ppe_sema);
 }
 
 static inline bool _ppe_src_cf_supported(lv_color_format_t cf)
@@ -624,7 +682,11 @@ static void _ppe_draw_mask_rect(lv_draw_task_t *t)
 }
 
 void lv_draw_ppe_configure_and_start_transfer(lv_draw_ppe_configuration_t *ppe_draw_conf) {
-    rtos_sema_take(g_ppe_ctx->trans_sema, RTOS_MAX_TIMEOUT);
+    while (s_ppe_yield && s_ppe_yield()) {
+        rtos_time_delay_ms(1);
+    }
+    int locked = lv_draw_ppe_lock(PPE_JOB_TIMEOUT_MS) == 0;
+    rtk_assert(locked, "lvgl ppe lock");
     uint8_t input_layer_id = PPE_INPUT_LAYER1_INDEX;
     PPE_InputLayer_InitTypeDef Input_Layer;
     PPE_InputLayer_StructInit(&Input_Layer);
@@ -707,12 +769,9 @@ void lv_draw_ppe_configure_and_start_transfer(lv_draw_ppe_configuration_t *ppe_d
         PPE_LayerEn(PPE_INPUT_LAYER1_BIT);
     }
 
-    InterruptRegister((IRQ_FUN)PPE_INTHandler_display, PPE_IRQ, (uint32_t)NULL, INT_PRI_MIDDLE);
-    InterruptEn(PPE_IRQ, INT_PRI_MIDDLE);
-    PPE_MaskINTConfig(PPE_BIT_INTR_ST_ALL_OVER, ENABLE);
-    PPE_Cmd(ENABLE);
-    rtos_sema_take(g_ppe_ctx->ppe_sema, RTOS_MAX_TIMEOUT);
-    rtos_sema_give(g_ppe_ctx->trans_sema);
+    int done = lv_draw_ppe_run(PPE_JOB_TIMEOUT_MS) == 0;
+    rtk_assert(done, "lvgl ppe job");
+    lv_draw_ppe_unlock();
 }
 
 static void _ppe_execute_drawing(lv_draw_ppe_unit_t *u)
