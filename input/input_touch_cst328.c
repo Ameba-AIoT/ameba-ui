@@ -61,6 +61,8 @@ struct cst328_data {
     gpio_irq_t gpio_irq;
     rtos_mutex_t lock;
     rtos_queue_t work_queue;
+    rtos_task_t work_task;
+    rtos_sema_t exit_sema;  // given by the work task when it no longer uses this struct
     bool initialized;
     bool enabled;
     u16 x;
@@ -394,6 +396,7 @@ static void cst328_work(void *param)
         }
     }
 
+    rtos_sema_give(ts->exit_sema);
     rtos_task_delete(NULL);
 }
 
@@ -427,15 +430,33 @@ static void cst328_init_chip(struct cst328_data *ts)
     cst328_init_gpio_irq(ts);
 }
 
+static void cst328_free(struct cst328_data *ts)
+{
+    rtos_mutex_delete_static(ts->lock);
+    rtos_queue_delete(ts->work_queue);
+    rtos_sema_delete(ts->exit_sema);
+    rtos_mem_free(ts);
+}
+
 static void cst328_init_ops(void)
 {
     RTK_LOGI(LOG_TAG, "Touch device initializing\n");
     CHECK_AND_RETURN(!cst328_device.priv);
 
     struct cst328_data *cst328 = (struct cst328_data *) rtos_mem_zmalloc(sizeof(struct cst328_data));
-    rtos_mutex_create_static(&cst328->lock);
+    if (!cst328) {
+        RTK_LOGE(LOG_TAG, "Failed to allocate device data\n");
+        return;
+    }
+
+    if (rtos_mutex_create_static(&cst328->lock) != RTK_SUCCESS ||
+        rtos_queue_create(&cst328->work_queue, MSG_Q_SIZE, sizeof(uint32_t)) != RTK_SUCCESS ||
+        rtos_sema_create_binary(&cst328->exit_sema) != RTK_SUCCESS) {
+        RTK_LOGE(LOG_TAG, "Failed to create mutex, queue or semaphore\n");
+        cst328_free(cst328);
+        return;
+    }
     rtos_mutex_give(cst328->lock);
-    rtos_queue_create(&cst328->work_queue, MSG_Q_SIZE, sizeof(uint32_t));
 
     cst328_init_i2c(cst328);
     cst328_init_chip(cst328);
@@ -444,8 +465,12 @@ static void cst328_init_ops(void)
     cst328->is_pressed = false;
     cst328_device.priv = cst328;
 
-    if (rtos_task_create(NULL, ((const char *)"cst328_work"), cst328_work, cst328, 1024 * 4, 3) != RTK_SUCCESS) {
+    if (rtos_task_create(&cst328->work_task, ((const char *)"cst328_work"), cst328_work, cst328, 1024 * 4, 3) != RTK_SUCCESS) {
         RTK_LOGE(LOG_TAG, "Failed to create cst328_work\n\r");
+        /* No task will give exit_sema, so clean up here and leave priv NULL for deinit. */
+        gpio_irq_deinit(&cst328->gpio_irq);
+        cst328_free(cst328);
+        cst328_device.priv = NULL;
     }
 }
 
@@ -454,11 +479,17 @@ static void cst328_deinit_ops(void)
     struct cst328_data *cst328 = (struct cst328_data*)cst328_device.priv;
     CHECK_AND_RETURN(cst328);
 
-    cst328->initialized = false;
-    rtos_mutex_delete_static(cst328->lock);
-    rtos_queue_delete(cst328->work_queue);
+    /* The touch callback runs in the work task, which cannot wait for its own exit. */
+    if (rtos_task_handle_get() == cst328->work_task) {
+        RTK_LOGE(LOG_TAG, "Do not call deinit from the touch callback\n");
+        return;
+    }
+
+    /* Stop the interrupt first, then free only after the work task has left its loop. */
     gpio_irq_deinit(&cst328->gpio_irq);
-    rtos_mem_free(cst328);
+    cst328->initialized = false;
+    rtos_sema_take(cst328->exit_sema, RTOS_MAX_DELAY);
+    cst328_free(cst328);
     cst328_device.priv = NULL;
 }
 
