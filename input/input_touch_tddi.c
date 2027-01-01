@@ -13,6 +13,8 @@
  * limitations under the License.
  */
 
+#include <stdlib.h>
+
 #include "i2c_api.h"
 #include "i2c_ex_api.h"
 #include "gpio_api.h"
@@ -65,6 +67,8 @@ struct tddi_data {
     gpio_irq_t gpio_irq;
     rtos_mutex_t lock;
     rtos_queue_t work_queue;
+    rtos_task_t work_task;
+    rtos_sema_t exit_sema;  // given by the work task when it no longer uses this struct
     bool initialized;
     bool enabled;
     u16 x;
@@ -353,6 +357,7 @@ static void tddi_work(void *param)
         }
     }
 
+    rtos_sema_give(ts->exit_sema);
     rtos_task_delete(NULL);
 }
 
@@ -392,6 +397,14 @@ static void tddi_init_chip(struct tddi_data *ts)
     RTK_LOGI(LOG_TAG, "Init chip: complete\n");
 }
 
+static void tddi_free(struct tddi_data *ts)
+{
+    rtos_mutex_delete_static(ts->lock);
+    rtos_queue_delete(ts->work_queue);
+    rtos_sema_delete(ts->exit_sema);
+    rtos_mem_free(ts);
+}
+
 static void tddi_init_ops(void)
 {
     RTK_LOGI(LOG_TAG, "Init ops: entering\n");
@@ -405,9 +418,14 @@ static void tddi_init_ops(void)
     }
 
     RTK_LOGI(LOG_TAG, "Init ops: creating mutex and queue\n");
-    rtos_mutex_create_static(&tddi->lock);
+    if (rtos_mutex_create_static(&tddi->lock) != RTK_SUCCESS ||
+        rtos_queue_create(&tddi->work_queue, MSG_Q_SIZE, sizeof(struct tddi_data *)) != RTK_SUCCESS ||
+        rtos_sema_create_binary(&tddi->exit_sema) != RTK_SUCCESS) {
+        RTK_LOGE(LOG_TAG, "Failed to create mutex, queue or semaphore\n");
+        tddi_free(tddi);
+        return;
+    }
     rtos_mutex_give(tddi->lock);
-    rtos_queue_create(&tddi->work_queue, MSG_Q_SIZE, sizeof(struct tddi_data *));
 
     RTK_LOGI(LOG_TAG, "Init ops: initializing I2C\n");
     tddi_init_i2c(tddi);
@@ -419,8 +437,12 @@ static void tddi_init_ops(void)
     RTK_LOGI(LOG_TAG, "Init ops: device data stored, initialzied=true\n");
 
     RTK_LOGI(LOG_TAG, "Init: creating work task\n");
-    if (rtos_task_create(NULL, ((const char *)"tddi_work"), tddi_work, tddi, 1024 * 4, 3) != RTK_SUCCESS) {
+    if (rtos_task_create(&tddi->work_task, ((const char *)"tddi_work"), tddi_work, tddi, 1024 * 4, 3) != RTK_SUCCESS) {
         RTK_LOGE(LOG_TAG, "Failed to create tddi_work\n\r");
+        /* No task will give exit_sema, so clean up here and leave priv NULL for deinit. */
+        gpio_irq_deinit(&tddi->gpio_irq);
+        tddi_free(tddi);
+        tddi_device.priv = NULL;
     } else {
         RTK_LOGI(LOG_TAG, "Init: work task created\n");
     }
@@ -431,11 +453,17 @@ static void tddi_deinit_ops(void)
     struct tddi_data *tddi = (struct tddi_data *)tddi_device.priv;
     CHECK_AND_RETURN(tddi);
 
-    tddi->initialized = false;
-    rtos_mutex_delete_static(tddi->lock);
-    rtos_queue_delete(tddi->work_queue);
+    /* The touch callback runs in the work task, which cannot wait for its own exit. */
+    if (rtos_task_handle_get() == tddi->work_task) {
+        RTK_LOGE(LOG_TAG, "Do not call deinit from the touch callback\n");
+        return;
+    }
+
+    /* Stop the interrupt first, then free only after the work task has left its loop. */
     gpio_irq_deinit(&tddi->gpio_irq);
-    rtos_mem_free(tddi);
+    tddi->initialized = false;
+    rtos_sema_take(tddi->exit_sema, RTOS_MAX_DELAY);
+    tddi_free(tddi);
     tddi_device.priv = NULL;
 }
 
