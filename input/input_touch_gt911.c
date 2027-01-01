@@ -97,6 +97,8 @@ struct gt911_data {
     i2c_t client;
     rtos_queue_t work_queue;
     rtos_mutex_t lock;
+    rtos_task_t work_task;
+    rtos_sema_t exit_sema;  // given by the work task when it no longer uses this struct
 };
 
 static input_device_t gt911_device;
@@ -405,22 +407,44 @@ static void gt911_work(void *param) {
         }
     }
 
+    rtos_sema_give(ts->exit_sema);
     rtos_task_delete(NULL);
+}
+
+static void gt911_free(struct gt911_data *ts) {
+    rtos_mutex_delete_static(ts->lock);
+    rtos_queue_delete(ts->work_queue);
+    rtos_sema_delete(ts->exit_sema);
+    rtos_mem_free(ts);
 }
 
 static void gt911_init_ops(void) {
     RTK_LOGI(LOG_TAG, "Touch device initialized\n");
     CHECK_AND_RETURN(!gt911_device.priv);
     struct gt911_data *gt911 = (struct gt911_data *) rtos_mem_zmalloc(sizeof(struct gt911_data));
-    rtos_mutex_create_static(&gt911->lock);
+    if (!gt911) {
+        RTK_LOGE(LOG_TAG, "Failed to allocate device data\n");
+        return;
+    }
+
+    if (rtos_mutex_create_static(&gt911->lock) != RTK_SUCCESS ||
+        rtos_queue_create(&gt911->work_queue, MSG_Q_SIZE, sizeof(uint32_t)) != RTK_SUCCESS ||
+        rtos_sema_create_binary(&gt911->exit_sema) != RTK_SUCCESS) {
+        RTK_LOGE(LOG_TAG, "Failed to create mutex, queue or semaphore\n");
+        gt911_free(gt911);
+        return;
+    }
     rtos_mutex_give(gt911->lock);
-    rtos_queue_create(&gt911->work_queue, MSG_Q_SIZE, sizeof(uint32_t));
     gt911_init_chip(gt911);
     gt911->initialized = true;
     gt911_device.priv = gt911;
 
-    if (rtos_task_create(NULL, ((const char *)"gt911_work"), gt911_work, gt911, 1024 * 4, 3) != RTK_SUCCESS) {
+    if (rtos_task_create(&gt911->work_task, ((const char *)"gt911_work"), gt911_work, gt911, 1024 * 4, 3) != RTK_SUCCESS) {
         RTK_LOGE(LOG_TAG, "Failed to create gt911_work\n\r");
+        /* No task will give exit_sema, so clean up here and leave priv NULL for deinit. */
+        gpio_irq_deinit(&gt911->gpio_irq);
+        gt911_free(gt911);
+        gt911_device.priv = NULL;
     }
 }
 
@@ -428,11 +452,17 @@ static void gt911_deinit_ops(void) {
     struct gt911_data *gt911 = (struct gt911_data*)gt911_device.priv;
     CHECK_AND_RETURN(gt911);
 
-    gt911->initialized = false;
-    rtos_mutex_delete_static(gt911->lock);
-    rtos_queue_delete(gt911->work_queue);
+    /* The touch callback runs in the work task, which cannot wait for its own exit. */
+    if (rtos_task_handle_get() == gt911->work_task) {
+        RTK_LOGE(LOG_TAG, "Do not call deinit from the touch callback\n");
+        return;
+    }
+
+    /* Stop the interrupt first, then free only after the work task has left its loop. */
     gpio_irq_deinit(&gt911->gpio_irq);
-    rtos_mem_free(gt911);
+    gt911->initialized = false;
+    rtos_sema_take(gt911->exit_sema, RTOS_MAX_DELAY);
+    gt911_free(gt911);
     gt911_device.priv = NULL;
 }
 
